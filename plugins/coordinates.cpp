@@ -315,6 +315,42 @@ static int msgOffFor(uintptr_t func) {
 static std::string lastLine;
 static double lastLineAt;
 static double nowSec() { return GetTickCount64() / 1000.0; }
+// Console variables from chat (2026-12-16, the user: "type something in chat like t1, t2, t3 for testing").
+// #cvar <name> <value> sets any, #t0..#t9 set mh.tireCamberThrustMultiplier (the game's tyre camber
+// term, registered at 0 -- off in vanilla) to a preset. Queued to the next game tick: never from inside
+// the chat callback, a ProcessEvent (the re-entrancy that crashed Suspension Tuning on 11-17).
+static const double CAMBER_PRESETS[10] = {0, 0.5, 1, 2, 5, 10, 20, 50, 100, 200};
+static std::wstring pendingCvar;
+static void runCvar(void*) {
+    static uintptr_t fExec = api->find_object("Function", "ExecuteConsoleCommand", "KismetSystemLibrary");
+    static uintptr_t fGetF = api->find_object("Function", "GetConsoleVariableFloatValue", "KismetSystemLibrary");
+    static uintptr_t ksl = api->find_object("KismetSystemLibrary", "Default__KismetSystemLibrary", "/Script/Engine");
+    std::wstring c; c.swap(pendingCvar);
+    if (c.empty() || !fExec || !ksl) { MT_LOG("cvar: ExecuteConsoleCommand not found"); return; }
+    int oCtx = api->field_offset(fExec, "WorldContextObject"), oCmd = api->field_offset(fExec, "Command");
+    if (oCtx < 0 || oCmd < 0) { MT_LOG("cvar: ExecuteConsoleCommand's parameters not found"); return; }
+    uintptr_t ctx = pawn() ? pawn() : pcObj;
+    alignas(16) unsigned char a[0x40] = {0};
+    FStr fs{(wchar_t*)c.c_str(), (int)c.size() + 1, (int)c.size() + 1};
+    memcpy(a + oCtx, &ctx, 8); memcpy(a + oCmd, &fs, sizeof fs);
+    api->process_event(ksl, fExec, a);
+    std::wstring name = c.substr(0, c.find(L' '));
+    float back = -12345;
+    int oName = fGetF ? api->field_offset(fGetF, "VariableName") : -1, oRet = fGetF ? api->field_offset(fGetF, "ReturnValue") : -1;
+    if (oName >= 0 && oRet >= 0) {
+        alignas(16) unsigned char g[0x40] = {0};
+        FStr fn{(wchar_t*)name.c_str(), (int)name.size() + 1, (int)name.size() + 1};
+        memcpy(g + oName, &fn, sizeof fn);
+        api->process_event(ksl, fGetF, g);
+        memcpy(&back, g + oRet, 4);
+    }
+    MT_LOG("cvar: %ls -> reads back %g", c.c_str(), back);
+}
+static void queueCvar(const std::string& name, const std::string& value) {
+    std::string s = name + " " + value;
+    pendingCvar.assign(s.begin(), s.end());
+    api->run_on_game_thread(runCvar, nullptr);
+}
 // Runs a '#' line once; false if it is not one.
 static bool runLine(const wchar_t* d, int n, const char* via, uintptr_t pc);
 static bool command(uintptr_t func, void* parms, const char* via, uintptr_t pc) {
@@ -343,6 +379,18 @@ static bool runLine(const wchar_t* d, int n, const char* via, uintptr_t pc) {
     // The POI Teleport plugin has its own commands; they are not this plugin's, and they are
     // not an error here either (2026-11-17: the plugin was beeping "unknown command" at them).
     if (cmd == "poi" || cmd == "pois" || cmd == "poireload") return true;
+    if (cmd.size() == 2 && (cmd[0] == 't' || cmd[0] == 'T') && cmd[1] >= '0' && cmd[1] <= '9') {
+        char v[32]; sprintf_s(v, "%g", CAMBER_PRESETS[cmd[1] - '0']);
+        queueCvar("mh.tireCamberThrustMultiplier", v);
+        return true;
+    }
+    if (cmd == "cvar") {
+        size_t sp = rest.find(' ');  // (not split(): it drops the first character, the '#')
+        std::string n = rest.substr(0, sp), v = sp == std::string::npos ? "" : rest.substr(sp + 1);
+        if (n.empty() || v.empty()) MT_LOG("chat: #cvar <name> <value>");
+        else queueCvar(n, v);
+        return true;
+    }
     if (cmd == "note") save("", rest.empty() ? "(empty note)" : rest);
     else if (cmd == "save") save(rest, "");
     else if (cmd == "return" || cmd == "back") goBack(rest);
